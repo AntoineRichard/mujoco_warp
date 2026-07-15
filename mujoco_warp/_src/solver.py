@@ -14,6 +14,7 @@
 # ==============================================================================
 
 import dataclasses
+import gc
 from math import ceil
 
 import warp as wp
@@ -4010,7 +4011,23 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
     # When the number of iterations reaches m.opt.iterations, solver_niter
     # becomes zero and all worlds are marked as converged to avoid an infinite loop.
     # note: we only launch the iteration kernel if everything is not done
-    wp.capture_while(nsolving, while_body=_solver_iteration, m=m, d=d, ctx=ctx, nsolving=nsolving, compact=compact)
+    #
+    # Pause Python's cyclic garbage collector for the duration of the conditional
+    # capture. wp.capture_while pauses the surrounding capture and records the body
+    # into a separate conditional body graph. If a gen-0 GC pass runs while the body
+    # graph is being recorded, it can free a Warp allocation that belongs to the
+    # parent capture; Warp then emits cudaGraphAddMemFreeNode against the parent's
+    # leaf nodes from inside the body graph, which fails with cudaErrorInvalidValue
+    # and latches a sticky CUDA error that poisons the next allocation (e.g. wp.clone).
+    # Disabling GC across the capture keeps every allocation freed by the correct
+    # graph and avoids the cross-graph free. GC is restored immediately afterwards.
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+      wp.capture_while(nsolving, while_body=_solver_iteration, m=m, d=d, ctx=ctx, nsolving=nsolving, compact=compact)
+    finally:
+      if gc_was_enabled:
+        gc.enable()
   else:
     # This branch is mostly for when JAX is used as it is currently not compatible
     # with CUDA graph conditional.
